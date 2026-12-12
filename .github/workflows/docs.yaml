@@ -22,14 +22,17 @@ jobs:
           fi
       - name: Build
         id: build
+        shell: bash
         run: |
           rm -rf .venv
           python3 -m venv .venv
-          source .venv/bin/activate
-          pip install -r docs/requirements.txt poetry
-          poetry config virtualenvs.create false
-          poetry install --no-interaction
-          PYTHONWARNINGS=error::UserWarning python -m pdoc --html --output-dir tmp --force --template-dir docs/templates media
+
+          # Invoke pip and the build tools through the venv interpreter directly.
+          # Do not rely on shell activation resolving the correct pip on self-hosted runners.
+          ./.venv/bin/python -c 'import sys; assert sys.prefix != sys.base_prefix, "Expected an isolated virtual environment"'
+          ./.venv/bin/python -m pip install -r docs/requirements.txt poetry
+          POETRY_VIRTUALENVS_CREATE=false ./.venv/bin/poetry install --no-interaction
+          PYTHONWARNINGS=error::UserWarning ./.venv/bin/python -m pdoc --html --output-dir tmp --force --template-dir docs/templates media
           tar -C tmp/media/ -cvf ./tmp.tar ./
       - name: Upload digest
         uses: actions/upload-artifact@v4
