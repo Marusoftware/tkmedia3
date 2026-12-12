@@ -3,7 +3,7 @@
 [![PyPI version](https://badge.fury.io/py/tkmedia.svg)](https://badge.fury.io/py/tkmedia)
 
 Video and audio playback, still-image display, and text subtitles for
-Tkinter on Python 3.9 and later. Install the package as `tkmedia` and
+Tkinter on Python 3.11 and later. Install the package as `tkmedia` and
 import it as `media`.
 
 ## Install

@@ -1,4 +1,4 @@
-Tkinter media playback and still-image display for Python 3.9 and later.
+Tkinter media playback and still-image display for Python 3.11 and later.
 The package is installed as `tkmedia` and imported as `media`.
 
 ## Installation
