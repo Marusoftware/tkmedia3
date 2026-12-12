@@ -4,7 +4,9 @@ on:
   push:
     branches:
       - master
-  #pull_request:
+  pull_request:
+    branches:
+      - master
 
 jobs:
   build:
@@ -26,10 +28,11 @@ jobs:
           rm -rf .venv
           python3 -m venv .venv
           source .venv/bin/activate
-          pip install -r docs/requirements.txt poetry
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -r docs/requirements.txt poetry
           poetry config virtualenvs.create false
           poetry install --no-interaction
-          PYTHONWARNINGS=error::UserWarning python -m pdoc --html --output-dir tmp --force --template-dir docs/templates media
+          PYTHONWARNINGS=error::UserWarning .venv/bin/python -m pdoc --html --output-dir tmp --force --template-dir docs/templates media
           tar -C tmp/media/ -cvf ./tmp.tar ./
       - name: Upload digest
         uses: actions/upload-artifact@v4
@@ -39,6 +42,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
   deploy:
+    if: github.event_name == 'push'
     permissions:
       pages: write      # to deploy to Pages
       id-token: write   # to verify the deployment originates from an appropriate source
