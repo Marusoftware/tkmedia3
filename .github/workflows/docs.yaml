@@ -40,7 +40,12 @@ jobs:
           "$VENV_DIR/bin/python" -m pip install -r docs/requirements.txt poetry
           # Confirm native extensions can be loaded from this filesystem before Poetry runs.
           "$VENV_DIR/bin/python" -c 'import backports.zstd'
+
+          # Tell Poetry to install into this external venv rather than creating another one.
+          export VIRTUAL_ENV="$VENV_DIR"
+          export PATH="$VENV_DIR/bin:$PATH"
           POETRY_VIRTUALENVS_CREATE=false "$VENV_DIR/bin/python" -m poetry install --no-interaction
+          "$VENV_DIR/bin/python" -c 'import sounddevice'
           PYTHONWARNINGS=error::UserWarning "$VENV_DIR/bin/python" -m pdoc --html --output-dir tmp --force --template-dir docs/templates media
           tar -C tmp/media/ -cvf ./tmp.tar ./
       - name: Upload digest
