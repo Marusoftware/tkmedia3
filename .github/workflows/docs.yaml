@@ -26,17 +26,22 @@ jobs:
         id: build
         shell: bash
         run: |
-          rm -rf .venv
-          python3 -m venv .venv
+          # The runner workspace is noexec, so native extensions in a workspace venv
+          # cannot be memory-mapped. Keep this temporary venv on the runner's home filesystem.
+          mkdir -p "${HOME}/.cache"
+          VENV_DIR="${HOME}/.cache/tkmedia3-docs-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          rm -rf "$VENV_DIR"
+          trap 'rm -rf "$VENV_DIR"' EXIT
+          printf 'Virtualenv: %s\n' "$VENV_DIR"
+          findmnt -T "$VENV_DIR" -o TARGET,OPTIONS
 
-          # Invoke pip and the build tools through the venv interpreter directly.
-          # Do not rely on shell activation resolving the correct pip on self-hosted runners.
-          ./.venv/bin/python -c 'import sys; assert sys.prefix != sys.base_prefix, "Expected an isolated virtual environment"'
-          ./.venv/bin/python -m pip install -r docs/requirements.txt poetry
-          # Run Poetry as a module instead of executing pip's generated launcher.
-          # This also works when the self-hosted runner workspace is mounted noexec.
-          POETRY_VIRTUALENVS_CREATE=false ./.venv/bin/python -m poetry install --no-interaction
-          PYTHONWARNINGS=error::UserWarning ./.venv/bin/python -m pdoc --html --output-dir tmp --force --template-dir docs/templates media
+          python3 -m venv "$VENV_DIR"
+          "$VENV_DIR/bin/python" -c 'import sys; assert sys.prefix != sys.base_prefix, "Expected an isolated virtual environment"'
+          "$VENV_DIR/bin/python" -m pip install -r docs/requirements.txt poetry
+          # Confirm native extensions can be loaded from this filesystem before Poetry runs.
+          "$VENV_DIR/bin/python" -c 'import backports.zstd'
+          POETRY_VIRTUALENVS_CREATE=false "$VENV_DIR/bin/python" -m poetry install --no-interaction
+          PYTHONWARNINGS=error::UserWarning "$VENV_DIR/bin/python" -m pdoc --html --output-dir tmp --force --template-dir docs/templates media
           tar -C tmp/media/ -cvf ./tmp.tar ./
       - name: Upload digest
         uses: actions/upload-artifact@v4
