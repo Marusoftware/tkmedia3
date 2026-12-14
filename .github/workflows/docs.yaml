@@ -33,7 +33,7 @@ jobs:
           rm -rf "$VENV_DIR"
           trap 'rm -rf "$VENV_DIR"' EXIT
           printf 'Virtualenv: %s\n' "$VENV_DIR"
-          findmnt -T "$VENV_DIR" -o TARGET,OPTIONS
+          findmnt -T "${HOME}/.cache" -o TARGET,OPTIONS
 
           python3 -m venv "$VENV_DIR"
           "$VENV_DIR/bin/python" -c 'import sys; assert sys.prefix != sys.base_prefix, "Expected an isolated virtual environment"'
