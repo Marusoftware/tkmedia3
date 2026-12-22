@@ -26,13 +26,14 @@ jobs:
         id: build
         shell: bash
         run: |
-          # The runner workspace is noexec, so native extensions in a workspace venv
-          # cannot be memory-mapped. Keep this temporary venv on the runner's home filesystem.
+          # Keep the venv outside the runner workspace. The self-hosted runner may
+          # mount its work directory with noexec, which prevents native extensions
+          # from being memory-mapped even when Python itself is invoked directly.
           mkdir -p "${HOME}/.cache"
           VENV_DIR="${HOME}/.cache/tkmedia3-docs-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           rm -rf "$VENV_DIR"
           trap 'rm -rf "$VENV_DIR"' EXIT
-          printf 'Virtualenv: %s\n' "$VENV_DIR"
+          printf 'Virtualenv: %s\\n' "$VENV_DIR"
           findmnt -T "${HOME}/.cache" -o TARGET,OPTIONS
 
           python3 -m venv "$VENV_DIR"
@@ -44,7 +45,8 @@ jobs:
           # Tell Poetry to install into this external venv rather than creating another one.
           export VIRTUAL_ENV="$VENV_DIR"
           export PATH="$VENV_DIR/bin:$PATH"
-          POETRY_VIRTUALENVS_CREATE=false "$VENV_DIR/bin/python" -m poetry install --no-interaction
+          export POETRY_VIRTUALENVS_CREATE=false
+          "$VENV_DIR/bin/python" -m poetry install --no-interaction
           "$VENV_DIR/bin/python" -c 'import sounddevice'
           PYTHONWARNINGS=error::UserWarning "$VENV_DIR/bin/python" -m pdoc --html --output-dir tmp --force --template-dir docs/templates media
           tar -C tmp/media/ -cvf ./tmp.tar ./
