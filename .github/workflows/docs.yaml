@@ -26,23 +26,24 @@ jobs:
         id: build
         shell: bash
         run: |
-          # Keep the venv outside the runner workspace. The self-hosted runner may
-          # mount its work directory with noexec, which prevents native extensions
-          # from being memory-mapped even when Python itself is invoked directly.
-          mkdir -p "${HOME}/.cache"
-          VENV_DIR="${HOME}/.cache/tkmedia3-docs-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          rm -rf "$VENV_DIR"
+          # Keep each run's venv outside the runner workspace, which may be mounted
+          # with noexec and prevent native extensions from being memory-mapped.
+          VENV_PARENT="${HOME}/.cache"
+          mkdir -p "$VENV_PARENT"
+          VENV_DIR="${VENV_PARENT}/tkmedia3-docs-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           trap 'rm -rf "$VENV_DIR"' EXIT
-          printf 'Virtualenv: %s\\n' "$VENV_DIR"
-          findmnt -T "${HOME}/.cache" -o TARGET,OPTIONS
+          printf 'Virtualenv: %s\n' "$VENV_DIR"
 
           python3 -m venv "$VENV_DIR"
+          findmnt -T "$VENV_DIR" -o TARGET,OPTIONS || true
+
+          # Invoke pip and the build tools through the isolated interpreter directly.
           "$VENV_DIR/bin/python" -c 'import sys; assert sys.prefix != sys.base_prefix, "Expected an isolated virtual environment"'
           "$VENV_DIR/bin/python" -m pip install -r docs/requirements.txt poetry
-          # Confirm native extensions can be loaded from this filesystem before Poetry runs.
+          # Verify that a native extension loads from the executable filesystem.
           "$VENV_DIR/bin/python" -c 'import backports.zstd'
 
-          # Tell Poetry to install into this external venv rather than creating another one.
+          # Make Poetry install project dependencies into this external venv.
           export VIRTUAL_ENV="$VENV_DIR"
           export PATH="$VENV_DIR/bin:$PATH"
           export POETRY_VIRTUALENVS_CREATE=false

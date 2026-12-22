@@ -15,7 +15,8 @@ concurrency:
 jobs:
   verify:
     name: Verify release tag
-    runs-on: ubuntu-latest
+    runs-on:
+      - self-hosted
     outputs:
       on_default_branch: ${{ steps.check.outputs.on_default_branch }}
     steps:
@@ -42,7 +43,8 @@ jobs:
 
   build:
     name: Build distributions
-    runs-on: ubuntu-latest
+    runs-on:
+      - self-hosted
     needs: verify
     if: needs.verify.outputs.on_default_branch == 'true'
     steps:
@@ -82,7 +84,8 @@ jobs:
 
   publish:
     name: Publish distributions to PyPI
-    runs-on: ubuntu-latest
+    runs-on:
+      - self-hosted
     needs:
       - verify
       - build
