@@ -3,7 +3,7 @@
 Applications normally use `media.Media.play` to construct this renderer.
 """
 
-from threading import Lock
+from threading import Lock, get_ident
 from weakref import ref
 
 from .exception import WrongOrderError
@@ -126,6 +126,12 @@ class Video():
         self._widget_size_tracker = widget_size_tracker
         self._widget_destroyed = False
         self._consumer_started = False
+        self._photoimage_size = None
+        self._photoimage_mode = None
+        self._photoimage_widget = None
+        self._photoimage_frame_type = None
+        self._photoimage_canvas_item = None
+        self._tk_thread_id = None
     def play(self, frame, frame_type):
         """Schedule drawing in `frame`, a Tkinter Label or Canvas.
 
@@ -143,6 +149,7 @@ class Video():
             self._widget_size_tracker.add_destroy_callback(self._on_widget_destroyed)
             if not self._widget_size_tracker.alive:
                 return
+        self._tk_thread_id = get_ident()
         subtitle_queue = getattr(self.ffmpeg, "_subtitleQ", None)
         if subtitle_queue is not None:
             if self.ffmpeg._ass_header is not None:
@@ -197,11 +204,18 @@ class Video():
         self.tkimage = None
         self.old_frame2 = None
         self._canvas_item = None
+        self._photoimage_size = None
+        self._photoimage_mode = None
+        self._photoimage_widget = None
+        self._photoimage_frame_type = None
+        self._photoimage_canvas_item = None
+        self._tk_thread_id = None
         self.frame = None
         self._close_widget_size_tracker()
 
     def reset(self):
         """Discard the pending frame and callback when the timeline changes."""
+        self._assert_tk_thread()
         self._cancel()
         self._consumer_started = False
         if self._subtitles is not None:
@@ -218,17 +232,77 @@ class Video():
             self._pending_frame[1].close()
             self._pending_frame=None
 
+    def _assert_tk_thread(self):
+        if self._tk_thread_id is not None and get_ident() != self._tk_thread_id:
+            raise RuntimeError("Video drawing must run on the Tkinter thread.")
+
+    def _photoimage_is_attached(self):
+        """Return whether the cached PhotoImage is still attached to its target."""
+        if (self._photoimage_widget is not self.frame
+                or self._photoimage_frame_type != self.frame_type
+                or self._photoimage_canvas_item != self._canvas_item):
+            if self.frame_type == "canvas":
+                self._canvas_item = None
+            return False
+
+        if self.frame_type == "label":
+            cget = getattr(self.frame, "cget", None)
+            if cget is None:
+                return True
+            try:
+                return cget("image") == str(self.tkimage)
+            except TclError:
+                return False
+
+        if self.frame_type == "canvas":
+            if self._canvas_item is None:
+                return False
+            item_type = getattr(self.frame, "type", None)
+            itemcget = getattr(self.frame, "itemcget", None)
+            if item_type is None or itemcget is None:
+                return True
+            try:
+                if item_type(self._canvas_item) != "image":
+                    self._canvas_item = None
+                    return False
+                return itemcget(self._canvas_item, "image") == str(self.tkimage)
+            except TclError:
+                self._canvas_item = None
+                return False
+
+        return False
+
+    def _draw_photoimage(self, image):
+        can_reuse = self.tkimage is not None and self._photoimage_is_attached()
+        if (can_reuse and self._photoimage_size == image.size
+                and self._photoimage_mode == image.mode):
+            try:
+                self.tkimage.paste(image)
+                return
+            except (AttributeError, TclError, RuntimeError, ValueError):
+                # Recreate the image if Tk no longer accepts updates to it.
+                pass
+
+        photo = ImageTk.PhotoImage(image, master=self.frame)
+        self._canvas_item = _set_widget_image(
+            self.frame, self.frame_type, photo, self._canvas_item)
+        self.old_frame2 = None
+        self.tkimage = photo
+        self._photoimage_size = image.size
+        self._photoimage_mode = image.mode
+        self._photoimage_widget = self.frame
+        self._photoimage_frame_type = self.frame_type
+        self._photoimage_canvas_item = self._canvas_item
+
     def _draw_frame(self, image):
-        self.old_frame2 = self.tkimage
+        self._assert_tk_thread()
         overlay = self._ass.image if self._ass is not None else None
         if overlay is not None:
             with image.copy() as composed:
                 composed.paste(overlay, mask=overlay.getchannel("A"))
-                self.tkimage = ImageTk.PhotoImage(composed, master=self.frame)
+                self._draw_photoimage(composed)
         else:
-            self.tkimage = ImageTk.PhotoImage(image, master=self.frame)
-        self._canvas_item = _set_widget_image(
-            self.frame, self.frame_type, self.tkimage, self._canvas_item)
+            self._draw_photoimage(image)
 
     def _refresh_ass(self):
         if self._ass is not None and self.old_frame is not None:
@@ -314,4 +388,10 @@ class Video():
             self.old_frame = None
         self.tkimage = None
         self.old_frame2 = None
+        self._photoimage_size = None
+        self._photoimage_mode = None
+        self._photoimage_widget = None
+        self._photoimage_frame_type = None
+        self._photoimage_canvas_item = None
+        self._tk_thread_id = None
         self.frame = None
