@@ -54,7 +54,7 @@ else:
         video=0 if streams["video"] else None,
         audio=0 if streams["audio"] else None,
         videoFrame=label,
-        video_size=(640, 360),
+        video_size="auto",
     )
     root.mainloop()
 ```
@@ -185,29 +185,59 @@ selects a device by its sounddevice index. Supported output layouts are
 `"mono"`, `"stereo"`, `"5.1"`, and `"7.1"`; the selected device must support
 the requested channel count.
 
-## Fit video to a widget
+### Playback buffers
 
-`video_size=(640, 360)` fits decoded frames inside those bounds while
-preserving their aspect ratio. It can enlarge or shrink the source.
-Omit `video_size` to keep the source dimensions.
+Audio and video use independent bounded queues. The defaults are 8 to 24
+audio batches and 2 to 4 video frames. An audio batch is one decoded audio
+frame, commonly around 1024 samples per channel. At 48 kHz, 8 such batches
+represent about 170 ms and 24 represent about 512 ms. The actual duration
+depends on the source codec and sample rate. Video queue counts are frames,
+so 2 to 4 frames represent about 67 to 133 ms at 30 fps.
 
-For a resizable area, cache the dimensions from Tkinter's `<Configure>`
-event and pass a callable that reads the cached tuple.
+Pass queue limits to `play()` to tune startup buffering and memory use.
 
 ```python
-bounds = (640, 360)
-
-def resized(event):
-    global bounds
-    bounds = (max(1, event.width), max(1, event.height))
-
-label.bind("<Configure>", resized)
-player.play(video=0, videoFrame=label, video_size=lambda: bounds)
+player.play(
+    video=0,
+    audio=0,
+    videoFrame=label,
+    audio_queue_min=12,
+    audio_queue_max=36,
+    video_queue_min=2,
+    video_queue_max=6,
+)
 ```
 
-The size callable runs on the decoder thread and must return positive
-pixel dimensions. Access Tk widgets only from the Tkinter thread.
-Already buffered frames retain their decoded size until displayed.
+Each `*_queue_min` value is the target number of decoded items to prebuffer
+before playback. Each `*_queue_max` value is the maximum number of items
+retained. Values must be positive integers, and the minimum cannot exceed
+the maximum. Playback can also start when a queue reaches its limit, so a
+slower selected track cannot hold up startup indefinitely. Audio waits for
+space when its queue is full so samples are preserved. Video keeps its first
+frames until the renderer consumes one, then drops the oldest queued frame
+when full so the renderer can catch up. Frame timestamps remain attached to
+queued items, so presentation continues against the shared playback clock.
+Seeking, stopping, and closing stop the decoder before clearing buffers.
+
+## Fit video to a widget
+
+Use `video_size="auto"` to scale decoded frames to the current size of the
+`videoFrame` widget. The size follows `<Configure>` events automatically.
+Tk dimensions are read on the Tkinter thread and cached for the decoder
+thread. The image keeps its aspect ratio and is never enlarged beyond the
+source resolution. Until Tk has assigned a usable geometry, the initial
+decode bound is 640 by 360 pixels.
+
+```python
+player.play(video=0, videoFrame=label, video_size="auto")
+```
+
+A fixed `video_size=(640, 360)` still fits frames inside those pixel bounds
+while preserving their aspect ratio. A callable can still supply custom
+bounds, but it runs on the decoder thread and must not access Tk widgets.
+Omit `video_size` to keep the source dimensions. Temporary widget sizes of
+zero or one pixel are ignored until a usable size is reported. The automatic
+size listener is removed when playback stops or the widget is destroyed.
 
 For Canvas output, pass `videoFrame=canvas, frame_type="canvas"`.
 Images are drawn at `(0, 0)` with a northwest anchor. The Canvas image item

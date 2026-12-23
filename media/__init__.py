@@ -5,8 +5,9 @@
 
 import tkinter as tk
 from typing import Literal, Optional, Union
+from weakref import ref as weakref_ref
 from .audio import Audio
-from .video import Video
+from .video import Video, WidgetSizeTracker
 from .picture import Picture
 from . import exception
 from ._ffmpeg import Stream, AudioFilter, VideoFilter
@@ -57,7 +58,9 @@ class Media():
     def play(self, audioDevice:Optional[int]=None, videoFrame:Optional[Union[tk.Label, tk.Canvas]]=None, video:Optional[int]=None,
              audio:Optional[int]=None, frame_type:Literal["label", "canvas"]="label",
              audio_layout:Literal["mono", "stereo", "5.1", "7.1"]="stereo", *,
-             video_size=None, subtitle:Optional[int]=None, subtitle_file=None):
+             video_size=None, subtitle:Optional[int]=None, subtitle_file=None,
+             audio_queue_min:Optional[int]=None, audio_queue_max:Optional[int]=None,
+             video_queue_min:Optional[int]=None, video_queue_max:Optional[int]=None):
         """
         Buffer the selected tracks and start playback.
 
@@ -71,10 +74,14 @@ class Media():
         - `audio_layout` — Output channel layout. The default is `"stereo"`.
           Also accepts `"mono"`, `"5.1"`, or `"7.1"`. The output device
           must support the corresponding channel count.
-        - `video_size` — Positive (width, height) pixel bounds, or a callable
-          returning them. Frames fit inside the bounds with their aspect
-          ratio preserved. The callable runs on the decoder thread and
-          must not access Tk widgets. `None` keeps the source dimensions.
+        - `video_size` — Positive (width, height) pixel bounds, a callable
+          returning them, or `"auto"` to follow `videoFrame` dimensions.
+          Frames preserve their aspect ratio. A callable runs on the decoder
+          thread and must not access Tk widgets. `None` keeps source dimensions.
+        - `audio_queue_min` / `audio_queue_max` — Minimum startup buffer and
+          maximum number of decoded audio batches. Defaults are 8 and 24.
+        - `video_queue_min` / `video_queue_max` — Minimum startup buffer and
+          maximum number of decoded video frames. Defaults are 2 and 4.
         - `subtitle` — Zero-based embedded text subtitle track position.
         - `subtitle_file` — External subtitle path, such as SRT or ASS.
           Select at most one subtitle source. Subtitles require video output.
@@ -92,21 +99,52 @@ class Media():
             options.update(subtitle=subtitle, subtitle_file=subtitle_file)
         if video is not None and (videoFrame is None or frame_type not in ("label", "canvas")):
             raise ValueError("Video requires a videoFrame with frame_type 'label' or 'canvas'.")
-        if video_size is not None:
+        if isinstance(video_size, str) and video_size != "auto":
+            raise ValueError("video_size string value must be 'auto'")
+        if video_size == "auto" and video is None:
+            raise ValueError("video_size='auto' requires a video stream and videoFrame.")
+        original_video_size = video_size
+        size_tracker = WidgetSizeTracker(videoFrame) if video_size == "auto" else None
+        if size_tracker is not None:
+            if not size_tracker.alive:
+                size_tracker.close()
+                raise ValueError("videoFrame must be a live Tk widget when video_size='auto'.")
+            owner_ref = weakref_ref(self)
+
+            def release_widget_reference():
+                owner = owner_ref()
+                if owner is not None and hasattr(owner, "play_options"):
+                    owner.play_options["videoFrame"] = None
+
+            size_tracker.add_destroy_callback(release_widget_reference)
+            options["video_size"] = size_tracker
+        elif video_size is not None:
             options["video_size"] = video_size
-            if audio is None and video is not None:
-                # Keep resized frames responsive to viewport changes.
-                options.update(queue_min=4, queue_max=8)
-        self.ffmpeg.load(audio=audio, video=video, block=True, audio_layout=audio_layout, **options)
+        try:
+            self.ffmpeg.load(audio=audio, video=video, block=True,
+                             audio_layout=audio_layout,
+                             audio_queue_min=audio_queue_min,
+                             audio_queue_max=audio_queue_max,
+                             video_queue_min=video_queue_min,
+                             video_queue_max=video_queue_max, **options)
+        except Exception:
+            if size_tracker is not None:
+                size_tracker.close()
+            raise
         if not video is None:
-            self.video=Video(self.ffmpeg, mode="w")
+            self.video=Video(self.ffmpeg, mode="w", widget_size_tracker=size_tracker)
         if not audio is None:
             self.audio=Audio(self.ffmpeg, mode="w")
         if not audio is None:
             self.audio.play(device=audioDevice)
         if not video is None:
             self.video.play(frame=videoFrame, frame_type=frame_type)
-        self.play_options={"audioDevice":audioDevice, "videoFrame":videoFrame, "video":video, "audio":audio, "frame_type":frame_type, "audio_layout":audio_layout, "video_size":video_size, "subtitle":subtitle, "subtitle_file":subtitle_file}
+        self.play_options={"audioDevice":audioDevice, "videoFrame":videoFrame, "video":video,
+                           "audio":audio, "frame_type":frame_type, "audio_layout":audio_layout,
+                           "video_size":original_video_size, "subtitle":subtitle,
+                           "subtitle_file":subtitle_file, "audio_queue_min":audio_queue_min,
+                           "audio_queue_max":audio_queue_max, "video_queue_min":video_queue_min,
+                           "video_queue_max":video_queue_max}
         self.status="play"
     def pause(self):
         """

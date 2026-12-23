@@ -1,5 +1,4 @@
 from typing import Literal
-import av
 import av, threading, time, numpy, warnings
 from av.filter import Graph, filters_available
 from av.audio.fifo import AudioFifo 
@@ -10,10 +9,11 @@ from .lib import StopWatch
 from .picture import _fit_size
 from .subtitle import decode_cues, read_subtitle_file, validate_text_stream
 
-def toImage(frame, bounds=None):
+def toImage(frame, bounds=None, *, allow_upscale=True):
     timestamp = frame.time
     if bounds is not None:
-        size = _fit_size((frame.width, frame.height), bounds)
+        size = _fit_size((frame.width, frame.height), bounds,
+                         allow_upscale=allow_upscale)
         if size != (frame.width, frame.height):
             frame = frame.reformat(width=size[0], height=size[1], format="rgb24")
     try:
@@ -113,12 +113,20 @@ class Stream():
                 "subtitles" : _stream_info(self.streams.subtitles),
                 "other" : _stream_info(self.streams.other)
             })
-            self.loader={"state":"stop", "thread":None, "queue_min":100, "queue_max":300, "audio":None, "video":None, "loaded":False, "audio_processor":[toSdArray], "video_processor":[self._convert_video], "frame_size": 0}
+            self.loader={"state":"stop", "thread":None, "queue_min":100, "queue_max":300,
+                         "audio_queue_min":8, "audio_queue_max":24,
+                         "video_queue_min":2, "video_queue_max":4,
+                         "audio":None, "video":None, "loaded":False,
+                         "audio_processor":[toSdArray], "video_processor":[self._convert_video],
+                         "frame_size": 0}
             self.loader["audio_layout"] = "stereo"
             self.loader["video_size"] = None
             self.loader["audio_processor"] = [self._convert_audio]
             self._loader_stop = threading.Event()
             self._buffer_ready = threading.Event()
+            self._video_consumer_started = threading.Event()
+            self._video_output_disabled = threading.Event()
+            self._video_queue_lock = threading.Lock()
             self._loader_error = None
             self._seek_point = None
             self._subtitle_stream = None
@@ -131,13 +139,16 @@ class Stream():
         return toSdArray(frame, layout=self.loader["audio_layout"])
     def _convert_video(self, frame):
         bounds = self.loader["video_size"]
+        allow_upscale = not getattr(bounds, "no_upscale", False)
         if callable(bounds):
             bounds = bounds()
-        return toImage(frame, bounds)
+        return toImage(frame, bounds, allow_upscale=allow_upscale)
 
     def load(self, audio=None, video=None, queue_min=None, queue_max=None, block=True,
              audio_layout:Literal["mono", "stereo", "5.1", "7.1"]="stereo", *,
-             video_size=None, subtitle=None, subtitle_file=None):
+             video_size=None, subtitle=None, subtitle_file=None,
+             audio_queue_min=None, audio_queue_max=None,
+             video_queue_min=None, video_queue_max=None):
         if audio is None and video is None:
             return
         if subtitle is not None and subtitle_file is not None:
@@ -165,25 +176,53 @@ class Stream():
             self.clear()
         self.loader["audio_layout"] = layout
         self.loader["video_size"] = video_size
-        if not queue_min is None:
-            self.loader["queue_min"]=queue_min
-        if not queue_max is None:
-            self.loader["queue_max"]=queue_max
+        legacy_queue_options = queue_min is not None or queue_max is not None
+        self.loader["queue_min"] = queue_min if queue_min is not None else 100
+        self.loader["queue_max"] = queue_max if queue_max is not None else 300
+        legacy_min = self.loader["queue_min"] if legacy_queue_options else None
+        legacy_max = self.loader["queue_max"] if legacy_queue_options else None
+        queue_options = {
+            "audio": (audio_queue_min, audio_queue_max, 8, 24),
+            "video": (video_queue_min, video_queue_max, 2, 4),
+        }
+        for kind, (specific_min, specific_max, default_min, default_max) in queue_options.items():
+            minimum = specific_min if specific_min is not None else (
+                legacy_min if legacy_min is not None else default_min)
+            maximum = specific_max if specific_max is not None else (
+                legacy_max if legacy_max is not None else default_max)
+            for name, value in ((f"{kind}_queue_min", minimum),
+                                (f"{kind}_queue_max", maximum)):
+                if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                    raise ValueError(f"{name} must be a positive integer")
+            if minimum > maximum and (specific_min is not None or specific_max is not None):
+                raise ValueError(f"{kind}_queue_min cannot exceed {kind}_queue_max")
+            self.loader[f"{kind}_queue_min"] = minimum
+            self.loader[f"{kind}_queue_max"] = maximum
         self.loader["audio"]=audio
         self.loader["video"]=video
+        self._video_consumer_started.clear()
+        self._video_output_disabled.clear()
         self._seek_point = None
-        self._selected_streams = tuple(selected.values())
+        self._selected_streams = tuple(selected[kind] for kind in ("audio", "video")
+                                       if kind in selected)
         self._subtitle_stream = subtitle_stream
         self._ass_header = header
         self._external_cues = external_cues
         self._subtitleQ = SimpleQueue() if subtitle is not None or subtitle_file is not None else None
         self._queue_external_cues(0)
+        if self._subtitle_stream is not None:
+            # Text subtitle tracks are small. Read their cues up front so the
+            # short video queue does not make subtitle timing depend on how
+            # quickly the decoder thread runs after play() returns.
+            self._loader_stop.clear()
+            self._load_active_cues(0)
+            self.ffmpeg.seek(0)
         if not audio is None:
             self._audioPreQ=AudioFifo()
-            self._audioQ=Queue(maxsize=self.loader["queue_max"])
+            self._audioQ=Queue(maxsize=self.loader["audio_queue_max"])
             self.loader["frame_size"]=self.info["streams"]["audio"][audio]["frame_size"]
         if not video is None:
-            self._videoQ=Queue(maxsize=self.loader["queue_max"])
+            self._videoQ=Queue(maxsize=self.loader["video_queue_max"])
         self.loader["generator"] = self.ffmpeg.demux(*self._selected_streams)
         self._start_loader()
         if block:
@@ -204,14 +243,81 @@ class Stream():
     def _queues(self):
         return [getattr(self, "_" + kind + "Q") for kind in ("audio", "video")
                 if self.loader[kind] is not None]
+    def _queue_items(self):
+        return [(kind, getattr(self, "_" + kind + "Q"))
+                for kind in ("audio", "video") if self.loader[kind] is not None]
+    def mark_video_consumer_started(self):
+        self._video_consumer_started.set()
+
+    def disable_video_output(self):
+        """Stop creating video images after the destination widget is gone."""
+        with self._video_queue_lock:
+            self._video_output_disabled.set()
+            self._video_consumer_started.set()
+            if self.loader["video"] is None:
+                return
+            queue = self._videoQ
+            while True:
+                try:
+                    item = queue.get_nowait()
+                except Empty:
+                    break
+                self._release_video_frame(item)
     def _update_loaded(self):
-        queues = self._queues()
-        # A full queue must be consumed before demuxing can continue, even
-        # when another stream has not reached queue_min yet.
-        if queues and (all(q.qsize() >= self.loader["queue_min"] for q in queues)
-                       or any(q.full() for q in queues)):
+        queues = self._queue_items()
+        # Audio backpressure must allow startup even when another selected
+        # stream has not reached its minimum prebuffer yet. Video can drop
+        # stale frames only after its renderer has consumed the first frame.
+        if queues and (all(q.qsize() >= self.loader[f"{kind}_queue_min"]
+                           for kind, q in queues)
+                       or any(kind == "audio" and q.full() for kind, q in queues)
+                       or any(kind == "video" and q.full()
+                              and not self._video_consumer_started.is_set()
+                              for kind, q in queues)):
             self.loader["loaded"] = True
             self._buffer_ready.set()
+
+    @staticmethod
+    def _release_video_frame(item):
+        if item is None:
+            return
+        image = item[1]
+        close = getattr(image, "close", None)
+        if close is not None:
+            close()
+
+    def _enqueue(self, kind, frame):
+        queue = getattr(self, "_" + kind + "Q")
+        if kind == "video":
+            while not self._loader_stop.is_set():
+                with self._video_queue_lock:
+                    if self._video_output_disabled.is_set():
+                        self._release_video_frame(frame)
+                        return
+                    try:
+                        queue.put_nowait(frame)
+                        self._update_loaded()
+                        return
+                    except Full:
+                        if self._video_consumer_started.is_set():
+                            try:
+                                stale = queue.get_nowait()
+                            except Empty:
+                                continue
+                            self._release_video_frame(stale)
+                            continue
+                self._loader_stop.wait(0.001)
+            self._release_video_frame(frame)
+            return
+        while not self._loader_stop.is_set():
+            try:
+                queue.put_nowait(frame)
+                self._update_loaded()
+                return
+            except Full:
+                # Audio is lossless. Wait for the sounddevice callback to
+                # consume buffered samples before demuxing more packets.
+                self._loader_stop.wait(0.001)
     def _loader(self):
         try:
             if self._seek_point is not None and self._subtitle_stream is not None:
@@ -222,7 +328,8 @@ class Stream():
             generator = self.loader["generator"]
             while not self._loader_stop.is_set():
                 if (self.loader["state"] == "pause"
-                        or any(q.full() for q in self._queues())):
+                        or any(kind == "audio" and queue.full()
+                               for kind, queue in self._queue_items())):
                     self._loader_stop.wait(0.001)
                     continue
                 try:
@@ -246,6 +353,8 @@ class Stream():
                         kind = "audio"
                     elif isinstance(frame, av.VideoFrame):
                         kind = "video"
+                        if self._video_output_disabled.is_set():
+                            continue
                         # Avoid spending image-conversion time on video the
                         # renderer would discard. Leave 400 ms of the renderer's
                         # lateness allowance for conversion and Tk drawing.
@@ -258,14 +367,7 @@ class Stream():
                         continue
                     for processor in self.loader[kind + "_processor"]:
                         frame = processor(frame)
-                    queue = getattr(self, "_" + kind + "Q")
-                    while not self._loader_stop.is_set():
-                        try:
-                            queue.put_nowait(frame)
-                            self._update_loaded()
-                            break
-                        except Full:
-                            self._loader_stop.wait(0.001)
+                    self._enqueue(kind, frame)
         except Exception as error:
             self._loader_error = error
         finally:
@@ -284,6 +386,7 @@ class Stream():
             self._seek_demux(point)
         self._queue_external_cues(point)
         self._seek_point = point
+        self._video_consumer_started.clear()
         self.stopwatch.setTime(point)
         self._start_loader()
         if block:
@@ -300,15 +403,13 @@ class Stream():
                 self._subtitleQ.put(cue)
 
     def _load_active_cues(self, point):
-        # A subtitle can start before the keyframe used for the video seek.
-        # Read only subtitle packets up to the target to restore overlapping cues.
+        # Preload the remaining text cues. Subtitle streams are small and this
+        # keeps display timing independent from video queue backpressure.
         self.ffmpeg.seek(min(0, self.ffmpeg.start_time or 0))
         packets = self.ffmpeg.demux(self._subtitle_stream)
         try:
             for packet in packets:
                 if self._loader_stop.is_set():
-                    break
-                if packet.pts is not None and float(packet.pts * packet.time_base) > point:
                     break
                 for cue in decode_cues(packet, bool(self._ass_header)):
                     if cue[1] > point:
@@ -322,9 +423,16 @@ class Stream():
             generator.close()
         if hasattr(self, "_audioPreQ"):
             self._audioPreQ = AudioFifo()
-        for queue in (*self._queues(), self._subtitleQ):
-            if queue is None:
-                continue
+        for kind, queue in self._queue_items():
+            while True:
+                try:
+                    item = queue.get_nowait()
+                except Empty:
+                    break
+                if kind == "video":
+                    self._release_video_frame(item)
+        if self._subtitleQ is not None:
+            queue = self._subtitleQ
             while True:
                 try:
                     queue.get_nowait()
@@ -341,6 +449,9 @@ class Stream():
         self._loader_stop.set()
         if block and self.loader["thread"] is not None:
             self.loader["thread"].join()
+        if block:
+            self.clear()
+            self.loader["loaded"] = False
         self.stopwatch.stop()
     def close(self):
         self.stop()
