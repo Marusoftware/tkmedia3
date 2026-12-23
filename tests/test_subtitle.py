@@ -67,7 +67,9 @@ class SubtitleTests(unittest.TestCase):
         track = player.info["streams"]["subtitles"][1]
         self.assertEqual((track["lang"], track["codec_name"]), ("jpn", "srt"))
 
-        with patch("media.subtitle.Label") as label, patch("media.video.ImageTk.PhotoImage"):
+        with patch("media.subtitle.Label") as label, patch("media.video.ImageTk.PhotoImage") as photo_image:
+            canvas.type.return_value = "image"
+            canvas.itemcget.side_effect = lambda item, option: str(photo_image.return_value)
             overlay = label.return_value
             overlay.master = canvas
             player.play(video=0, videoFrame=canvas, frame_type="canvas", **options)
@@ -90,7 +92,7 @@ class SubtitleTests(unittest.TestCase):
             overlay.place_forget.assert_called_once()
             tick(3.5)
             overlay.configure.assert_called_with(text="こんにちは\nSecond line", wraplength=628)
-            self.assertGreater(canvas.itemconfigure.call_count, 0)
+            canvas.itemconfigure.assert_not_called()
             canvas.create_image.assert_called_once()
             tick(4.5)
             self.assertEqual(overlay.place_forget.call_count, 2)
