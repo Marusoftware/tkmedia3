@@ -43,8 +43,11 @@ class Media():
         PyAV reports source opening and probing errors to the caller.
         """
         self.ffmpeg=Stream(url, mode, **options)
-        #: Container metadata and per-type stream lists. Container duration is
-        #: in microseconds; stream durations use each stream's time_base.
+        #: Container metadata and per-type stream lists. In read mode, this
+        #: includes container properties and video, audio, data, subtitle,
+        #: and other stream entries. Container duration is in microseconds;
+        #: stream durations use each stream's time_base. See the guide's
+        #: `Media.info structure` section for field names and Python types.
         self.info=self.ffmpeg.info
         self.ffmpegs=self.ffmpeg.streams
         #: Playback clock. Call getTime() to read the position in seconds.

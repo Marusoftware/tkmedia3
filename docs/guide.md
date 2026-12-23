@@ -103,6 +103,61 @@ Inspect `player.info["streams"]` before selecting tracks. Each of its
 Track selectors use a zero-based position within the corresponding list.
 The `"index"` value inside a dictionary is the container-wide stream index.
 
+### `Media.info` structure
+
+`player.info` is a dictionary. Its keys depend on the opening mode. The
+container fields are available in both modes, while the media properties
+and `"streams"` are added in read mode (`mode="r"`).
+
+| Key | Python type | Description |
+| --- | --- | --- |
+| `codec_name` | `list[str]` | Container format names. A comma-separated PyAV value is split into a list. |
+| `codec_long` | `str` | Human-readable container format name. |
+| `mode` | `Literal["r", "w"]` | Mode passed to `Media`. |
+| `bit_rate` | `int \| None` | Container bit rate. Read mode only. |
+| `duration` | `int \| None` | Container duration in microseconds. Read mode only. |
+| `size` | `int \| None` | Container size in bytes. Read mode only. |
+| `start_time` | `int \| None` | Container start time in microseconds. Read mode only. |
+| `streams` | `dict[Literal["video", "audio", "data", "subtitles", "other"], list[dict \| None]]` | Stream information grouped by stream type. Read mode only. |
+
+The `"streams"` dictionary always has the keys `"video"`, `"audio"`,
+`"data"`, `"subtitles"`, and `"other"`. Each value is a list, which is
+empty when the container has no stream of that type. Video, audio, and
+subtitle entries are dictionaries with the following fields.
+
+| Field | Python type | Description |
+| --- | --- | --- |
+| `duration` | `int \| None` | Stream duration in the stream's time base. |
+| `id` | `int` | Stream ID reported by the container. |
+| `index` | `int` | Container-wide stream index. |
+| `lang` | `str \| None` | Language metadata, when available. |
+| `meta` | `dict[str, str]` | Metadata attached to the stream. |
+| `codec_name` | `str` | Codec name. |
+| `codec_long` | `str` | Human-readable codec name. |
+| `time_base` | `fractions.Fraction \| None` | Time base used by stream timestamps, when available. |
+| `start_time` | `int \| None` | Stream start timestamp in its time base. |
+
+Video and audio entries also contain these fields.
+
+| Field | Python type | Description |
+| --- | --- | --- |
+| `frame_count` | `int` | Number of frames reported by the stream. |
+| `bit_rate` | `int \| None` | Codec bit rate, when available. |
+| `delay` | `int` | Codec delay. |
+
+Audio entries add `channel: int`, `channel_name: str`, `sample_rate: int`,
+and `frame_size: int`. Video entries add `width: int`, `height: int`,
+`fps: fractions.Fraction | None`, and
+`aspect_ratio: fractions.Fraction | None`.
+
+Subtitle entries contain the common fields above, without `frame_count`,
+`bit_rate`, or `delay`. At present, entries in the `"data"` and `"other"`
+lists are `None` because those stream types do not have a dictionary
+representation in this implementation.
+
+Values provided by PyAV may be `None` when the container or codec does not
+report that information. A missing stream is represented by an empty list.
+
 ```python
 for number, track in enumerate(player.info["streams"]["audio"]):
     print(number, track["codec_name"], track["lang"], track["channel_name"])
