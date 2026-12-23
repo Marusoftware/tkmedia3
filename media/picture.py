@@ -6,9 +6,11 @@ from typing import Literal
 from PIL import Image, ImageOps, ImageTk
 
 
-def _fit_size(source_size, bounds):
+def _fit_size(source_size, bounds, *, allow_upscale=True):
     width, height = source_size
     ratio = min(bounds[0] / width, bounds[1] / height)
+    if not allow_upscale:
+        ratio = min(1.0, ratio)
     return max(1, int(width * ratio)), max(1, int(height * ratio))
 
 

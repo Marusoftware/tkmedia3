@@ -39,7 +39,7 @@ def close():
     root.destroy()
 
 root.protocol("WM_DELETE_WINDOW", close)
-player.play(video=0, videoFrame=label, video_size=(640, 360))
+player.play(video=0, videoFrame=label, video_size="auto")
 root.mainloop()
 ```
 
