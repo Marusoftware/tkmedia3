@@ -12,7 +12,7 @@ from .picture import Picture
 from . import exception
 from ._ffmpeg import Stream, AudioFilter, VideoFilter
 
-__version__="0.1.2"
+__version__="0.1.6"
 __license__="MIT License"
 __author__="Marusoftware"
 __author_email__="marusoftware@outlook.jp"
