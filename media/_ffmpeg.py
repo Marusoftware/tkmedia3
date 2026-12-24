@@ -28,49 +28,170 @@ def toSdArray(frame, layout:Literal["mono", "stereo", "5.1", "7.1"]="stereo"):
     channels = len(converted.layout.channels)
     return (frame.time, converted.to_ndarray().reshape(-1, channels).copy(order='C'))
 
-class AudioFilter():
-    """Experimental PyAV audio filter wrapper.
+class _FilterFrames(list):
+    """Internal marker for a processor that may produce zero or more frames."""
 
-    This API is unfinished. `getFilter()` has no implementation and
-    `addFilter()` supports only the current direct source-to-sink setup.
-    """
-    def __init__(self, stream=None, width=None, height=None, format=None, name=None):
-        self.filter=Graph()
-        self.src=self.filter.add_abuffer(template=stream, width=width, height=height, format=format, name=name)
-    def addFilter(self, filter, arg):
-        f = self.filter.add(filter=filter, args=arg)
-        self.src.link_to(f)
-        f.link_to(self.filter.add("buffersink"))#thinking...
-        self.filter.configure()
+
+class _FilterGraph:
+    """Shared sequential-filter handling for the public audio/video wrappers."""
+
+    sink_name = None
+
+    def __init__(self):
+        self.filter = None
+        self.src = None
+        self.sink = None
+        self._filter_specs = []
+        self._nodes = []
+        self._started = False
+        self._flushed = False
+        self._lock = threading.RLock()
+        self._build_graph()
+
+    def _add_source(self):
+        raise NotImplementedError
+
+    def _build_graph(self):
+        self.filter = Graph()
+        self.src = self._add_source()
+        self.sink = None
+        self._nodes = []
+        previous = self.src
+        for filter_name, args, kwargs in self._filter_specs:
+            node = self.filter.add(filter_name, args=args, **kwargs)
+            previous.link_to(node)
+            previous = node
+            self._nodes.append((filter_name, node))
+        if self._nodes:
+            self.sink = self.filter.add(self.sink_name)
+            previous.link_to(self.sink)
+            self.filter.configure()
+        self._started = False
+        self._flushed = False
+
+    def addFilter(self, filter, arg=None, **kwargs):
+        """Append a filter to the graph and return its PyAV FilterContext.
+
+        Filters are linked in the order in which this method is called.
+        Configure the graph before registering ``Process`` with a Stream.
+        """
+        with self._lock:
+            if self._started and not self._flushed:
+                raise RuntimeError("Cannot change filters while the graph is processing. Stop or seek the stream first.")
+            self._filter_specs.append((filter, arg, dict(kwargs)))
+            try:
+                self._build_graph()
+            except Exception:
+                self._filter_specs.pop()
+                self._build_graph()
+                raise
+            return self._nodes[-1][1]
+
+    def configure(self):
+        """Configure the graph. ``addFilter`` configures it automatically."""
+        with self._lock:
+            if not self._nodes:
+                raise ValueError("Add at least one filter before configuring the graph.")
+            self.filter.configure()
+            return self
+
     def Process(self, frame):
-        self.filter.push(frame=frame)
-        return self.filter.pull()
-    def getFilter(self):
-        pass
+        """Process one input frame and return every currently available frame.
+
+        The result is a list-like batch because a filter may delay output or
+        produce more than one frame for an input frame.
+        """
+        with self._lock:
+            if not self._nodes:
+                raise RuntimeError("No filters have been added to this graph.")
+            if self._flushed:
+                raise RuntimeError("The filter graph reached EOF. Call reset() before processing more frames.")
+            self._started = True
+            self.filter.push(frame)
+            return self._pull_available()
+
+    def _pull_available(self):
+        frames = _FilterFrames()
+        while True:
+            try:
+                frames.append(self.filter.pull())
+            except BlockingIOError:
+                break
+            except EOFError:
+                self._flushed = True
+                break
+        return frames
+
+    def flush(self):
+        """Send EOF to the graph and return all delayed output frames."""
+        with self._lock:
+            if not self._nodes or self._flushed:
+                return _FilterFrames()
+            self.filter.push(None)
+            frames = self._pull_available()
+            self._flushed = True
+            return frames
+
+    def reset(self):
+        """Rebuild the graph and discard buffered frames, for example after seek."""
+        with self._lock:
+            self._build_graph()
+            return self
+
+    def getFilter(self, name=None):
+        """Return all configured contexts, or the first matching filter context."""
+        with self._lock:
+            if name is None:
+                return [node for _, node in self._nodes]
+            for filter_name, node in self._nodes:
+                if name in (filter_name, node.name):
+                    return node
+            return None
+
     def availableFilters(self):
+        """Return filter names available in this PyAV/FFmpeg build."""
         return filters_available
 
-class VideoFilter():
-    """Experimental PyAV video filter wrapper.
 
-    This API is unfinished. `getFilter()` has no implementation and
-    `addFilter()` supports only the current direct source-to-sink setup.
+class AudioFilter(_FilterGraph):
+    """Build a sequential PyAV audio filter graph for decoded AudioFrames.
+
+    ``stream`` should be the selected PyAV AudioStream. Source parameters can
+    instead be supplied explicitly with ``sample_rate``, ``format``, and
+    ``layout`` or ``channels``.
     """
-    def __init__(self, stream=None, width=None, height=None, format=None, name=None):
-        self.filter=Graph()
-        self.src=self.filter.add_buffer(template=stream, width=width, height=height, format=format, name=name)
-    def addFilter(self, filter, arg):
-        f = self.filter.add(filter=filter, args=arg)
-        self.src.link_to(f)
-        f.link_to(self.filter.add("buffersink"))#thinking...
-        self.filter.configure()
-    def Process(self, frame):
-        self.filter.push(frame=frame)
-        return self.filter.pull()
-    def getFilter(self):
-        pass
-    def availableFilters(self):
-        return filters_available
+    sink_name = "abuffersink"
+
+    def __init__(self, stream=None, width=None, height=None, format=None, name=None,
+                 *, sample_rate=None, layout=None, channels=None, time_base=None):
+        if width is not None or height is not None:
+            raise ValueError("AudioFilter source parameters use sample_rate and layout, not width or height.")
+        self._source_options = dict(template=stream, sample_rate=sample_rate,
+                                    format=format, layout=layout, channels=channels,
+                                    name=name, time_base=time_base)
+        super().__init__()
+
+    def _add_source(self):
+        return self.filter.add_abuffer(**self._source_options)
+
+
+class VideoFilter(_FilterGraph):
+    """Build a sequential PyAV video filter graph for decoded VideoFrames.
+
+    ``stream`` should be the selected PyAV VideoStream. Source parameters can
+    instead be supplied explicitly with ``width``, ``height``, ``format``,
+    and optionally ``time_base``.
+    """
+    sink_name = "buffersink"
+
+    def __init__(self, stream=None, width=None, height=None, format=None, name=None,
+                 *, time_base=None):
+        self._source_options = dict(template=stream, width=width, height=height,
+                                    format=format, name=name, time_base=time_base)
+        super().__init__()
+
+    def _add_source(self):
+        return self.filter.add_buffer(**self._source_options)
 
 class Stream():
     def __init__(self, path, mode:Literal["r", "w"]="r", **options):#TODO: write support
@@ -122,6 +243,8 @@ class Stream():
             self.loader["audio_layout"] = "stereo"
             self.loader["video_size"] = None
             self.loader["audio_processor"] = [self._convert_audio]
+            self.loader["audio_sample_rate"] = None
+            self._processed_audio_sample_rate = None
             self._loader_stop = threading.Event()
             self._buffer_ready = threading.Event()
             self._video_consumer_started = threading.Event()
@@ -136,6 +259,12 @@ class Stream():
         elif mode == "w":
             pass
     def _convert_audio(self, frame):
+        sample_rate = frame.sample_rate
+        if self._processed_audio_sample_rate is None:
+            self._processed_audio_sample_rate = sample_rate
+            self.loader["audio_sample_rate"] = sample_rate
+        elif self._processed_audio_sample_rate != sample_rate:
+            raise ValueError("Audio processors changed the sample rate during playback.")
         return toSdArray(frame, layout=self.loader["audio_layout"])
     def _convert_video(self, frame):
         bounds = self.loader["video_size"]
@@ -143,6 +272,45 @@ class Stream():
         if callable(bounds):
             bounds = bounds()
         return toImage(frame, bounds, allow_upscale=allow_upscale)
+
+    def _reset_processors(self):
+        """Reset each registered filter once after its loader thread has stopped."""
+        seen = set()
+        for kind in ("audio", "video"):
+            for processor in tuple(self.loader[kind + "_processor"]):
+                owner = getattr(processor, "__self__", None)
+                if isinstance(owner, _FilterGraph) and id(owner) not in seen:
+                    owner.reset()
+                    seen.add(id(owner))
+
+    def _process_frames(self, frames, processors):
+        """Run the remaining processor stages while preserving filter batches."""
+        frames = list(frames)
+        for processor in processors:
+            processed = []
+            for frame in frames:
+                if frame is None:
+                    continue
+                result = processor(frame)
+                if isinstance(result, _FilterFrames):
+                    processed.extend(result)
+                elif result is not None:
+                    processed.append(result)
+            frames = processed
+            if not frames:
+                break
+        return frames
+
+    def _flush_processors(self, kind):
+        """Flush filters in pipeline order and pass delayed frames downstream."""
+        processors = tuple(self.loader[kind + "_processor"])
+        for index, processor in enumerate(processors):
+            owner = getattr(processor, "__self__", None)
+            if not isinstance(owner, _FilterGraph):
+                continue
+            frames = owner.flush()
+            for output in self._process_frames(frames, processors[index + 1:]):
+                self._enqueue(kind, output)
 
     def load(self, audio=None, video=None, queue_min=None, queue_max=None, block=True,
              audio_layout:Literal["mono", "stereo", "5.1", "7.1"]="stereo", *,
@@ -174,6 +342,7 @@ class Stream():
         if "generator" in self.loader:
             self.stop()
             self.clear()
+        self._reset_processors()
         self.loader["audio_layout"] = layout
         self.loader["video_size"] = video_size
         legacy_queue_options = queue_min is not None or queue_max is not None
@@ -200,6 +369,9 @@ class Stream():
             self.loader[f"{kind}_queue_max"] = maximum
         self.loader["audio"]=audio
         self.loader["video"]=video
+        self.loader["audio_sample_rate"] = (
+            self.info["streams"]["audio"][audio]["sample_rate"] if audio is not None else None)
+        self._processed_audio_sample_rate = None
         self._video_consumer_started.clear()
         self._video_output_disabled.clear()
         self._seek_point = None
@@ -319,6 +491,7 @@ class Stream():
                 # consume buffered samples before demuxing more packets.
                 self._loader_stop.wait(0.001)
     def _loader(self):
+        reached_eof = False
         try:
             if self._seek_point is not None and self._subtitle_stream is not None:
                 self._load_active_cues(self._seek_point)
@@ -335,6 +508,7 @@ class Stream():
                 try:
                     item = next(generator)
                 except StopIteration:
+                    reached_eof = True
                     break
                 if item.stream.type == "subtitle":
                     for cue in decode_cues(item, bool(self._ass_header)):
@@ -365,9 +539,13 @@ class Stream():
                     else:
                         warnings.warn("Unknown frame type.", Warning)
                         continue
-                    for processor in self.loader[kind + "_processor"]:
-                        frame = processor(frame)
-                    self._enqueue(kind, frame)
+                    processors = tuple(self.loader[kind + "_processor"])
+                    for output in self._process_frames([frame], processors):
+                        self._enqueue(kind, output)
+            if reached_eof and not self._loader_stop.is_set():
+                for kind in ("audio", "video"):
+                    if self.loader[kind] is not None:
+                        self._flush_processors(kind)
         except Exception as error:
             self._loader_error = error
         finally:
@@ -451,6 +629,7 @@ class Stream():
             self.loader["thread"].join()
         if block:
             self.clear()
+            self._reset_processors()
             self.loader["loaded"] = False
         self.stopwatch.stop()
     def close(self):

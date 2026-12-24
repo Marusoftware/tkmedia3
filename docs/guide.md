@@ -219,6 +219,125 @@ when full so the renderer can catch up. Frame timestamps remain attached to
 queued items, so presentation continues against the shared playback clock.
 Seeking, stopping, and closing stop the decoder before clearing buffers.
 
+## Audio and video filters
+
+`media.AudioFilter` and `media.VideoFilter` wrap a PyAV Filter Graph. Add
+filters in the order they should run. The graph connects the source, each
+filter, and the matching buffer sink automatically.
+
+Create the filter wrappers and register their `Process` methods before
+calling `Media.play()`. `Media.ffmpeg` is the internal `Stream` instance.
+Its existing processor lists are used, so the filter runs before the normal
+audio-array or video-image conversion.
+
+### Video example
+
+```python
+from media import Media, VideoFilter
+
+player = Media("input.mp4")
+video_filter = VideoFilter(stream=player.ffmpegs.video[0])
+video_filter.addFilter("scale", "1280:720")
+
+# The eq filter may be missing from some FFmpeg builds.
+if "eq" in video_filter.availableFilters():
+    video_filter.addFilter("eq", "brightness=0.05:contrast=1.1")
+
+player.ffmpeg.loader["video_processor"].insert(0, video_filter.Process)
+player.play(video=0, videoFrame=label)
+```
+
+`scale` changes the decoded frame dimensions. `eq` adjusts brightness and
+contrast when that filter is available. Both are applied in the order added.
+Omit the `eq` step when it is unavailable.
+
+### Audio example
+
+```python
+from media import AudioFilter, Media
+
+player = Media("input.mp4")
+audio_filter = AudioFilter(stream=player.ffmpegs.audio[0])
+audio_filter.addFilter("volume", "0.8")
+audio_filter.addFilter("aresample", "44100")
+
+player.ffmpeg.loader["audio_processor"].insert(0, audio_filter.Process)
+player.play(audio=0)
+```
+
+`volume` adjusts the signal level. `aresample` changes the sample rate. The
+resulting sample rate is also used to open the audio output device.
+
+### Combining filters and processor lists
+
+Add multiple filters to one graph to build a sequential chain. Audio and
+video graphs are independent, and both can be registered for one player.
+
+```python
+video_filter = VideoFilter(stream=player.ffmpegs.video[0])
+video_filter.addFilter("scale", "1280:720")
+if "eq" in video_filter.availableFilters():
+    video_filter.addFilter("eq", "brightness=0.05:contrast=1.1")
+
+audio_filter = AudioFilter(stream=player.ffmpegs.audio[0])
+audio_filter.addFilter("volume", "0.8")
+audio_filter.addFilter("aresample", "44100")
+
+player.ffmpeg.loader["video_processor"].insert(0, video_filter.Process)
+player.ffmpeg.loader["audio_processor"].insert(0, audio_filter.Process)
+player.play(video=0, audio=0, videoFrame=label)
+```
+
+The `eq` step in this combined example also requires that filter to be
+available in the installed FFmpeg build. The `video_processor` and
+`audio_processor` lists can contain other processors before or after the
+filter method. Keep the normal conversion processor in the list. The
+examples insert at position zero so `toImage` and `toSdArray` receive the
+filtered frames.
+
+When no filter is registered, the default processor lists continue to
+convert decoded video to Pillow images and audio to NumPy arrays as before.
+The `Process` method returns a list-like batch of zero, one, or multiple
+frames. The Stream expands that batch before running later processors. A
+filter that buffers input can return an empty batch temporarily, so no
+invalid value is passed to the conversion processor.
+
+### Filter API and lifecycle
+
+Both wrappers accept the selected PyAV stream as `stream`. Video source
+parameters can instead be supplied with `width`, `height`, `format`, and
+`time_base`. Audio source parameters can be supplied with `sample_rate`,
+`format`, `layout` or `channels`, and `time_base`.
+
+| Method | Description |
+| --- | --- |
+| `addFilter(name, args=None, **options)` | Append and connect one FFmpeg filter. Each call rebuilds and configures the sequential graph. |
+| `Process(frame)` | Push one frame and return all output currently available. Register this method in a processor list. |
+| `flush()` | Send EOF and return delayed output frames. Stream calls this automatically at natural EOF. |
+| `reset()` | Rebuild the graph and discard buffered frames. Stream does this after a seek and when stopping. |
+| `getFilter()` | Return the configured PyAV filter contexts. `getFilter(name)` returns the first context matching its filter name or node name. |
+| `availableFilters()` | Return the set of filter names available in the active PyAV/FFmpeg build. |
+
+Filter availability depends on the FFmpeg libraries bundled with or linked
+by the installed PyAV package. Check `availableFilters()` before adding an
+optional filter. Invalid names, arguments, incompatible frame formats, and
+graph configuration errors are raised to the caller and also reported by a
+blocking `Media.play()` or seek operation when they occur in the loader.
+
+Filter graphs add CPU and memory work to decoding. Some filters buffer many
+frames or produce delayed output. Natural end of file sends EOF to each
+registered graph and routes the remaining frames through the processors
+that follow it. `stop()` and `close()` discard pending graph output. `seek()`
+stops the decoder, clears queued frames, and rebuilds the graphs so output
+from the previous position cannot appear after the seek.
+
+Build and register graphs before playback. Changing a graph after it has
+started processing raises `RuntimeError`. Stop playback before adding or
+changing filters. For advanced use, the PyAV graph and source are exposed as
+`filter` and `src`, and the configured sink is available as `sink`. Direct
+PyAV graph operations must follow PyAV's graph lifecycle and must not race
+with Stream processing.
+
 ## Fit video to a widget
 
 Use `video_size="auto"` to scale decoded frames to the current size of the
@@ -303,9 +422,11 @@ The classes `media.Audio` and `media.Video` expose the lower-level playback
 components used by `Media`. Audio device queries are in `media.audio`,
 and playback exceptions are in `media.exception`.
 
-`media.AudioFilter` and `media.VideoFilter` are experimental wrappers with
-unfinished methods. Recording and writing media are also unfinished.
-The supported examples use read mode and playback output.
+`media.AudioFilter` and `media.VideoFilter` provide sequential PyAV Filter
+Graphs for decoded audio and video. See [Audio and video filters](#audio-and-video-filters)
+for setup, processor registration, examples, and lifecycle details.
+Recording and writing media are still unfinished. The supported examples
+use read mode and playback output.
 
 ## Build the documentation
 
