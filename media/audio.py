@@ -55,7 +55,8 @@ class Audio():
         else:
             streamOptions.update(output_device_index=self.device)
         self.streamOptions=streamOptions
-        self.sdStream=Sounddevice(mode=self.mode, dataQueue=self.ffmpeg._audioQ, stopwatch=self.stopwatch, streamOptions={"samplerate":info["sample_rate"], "blocksize":info["frame_size"], "channels":self.channels, "device":self.device})
+        sample_rate = self.ffmpeg.loader.get("audio_sample_rate") or info["sample_rate"]
+        self.sdStream=Sounddevice(mode=self.mode, dataQueue=self.ffmpeg._audioQ, stopwatch=self.stopwatch, streamOptions={"samplerate":sample_rate, "blocksize":info["frame_size"], "channels":self.channels, "device":self.device})
         self.played=True
         self.sdStream.Play()
     def pause(self):
