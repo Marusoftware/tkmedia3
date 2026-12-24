@@ -55,6 +55,40 @@ class Media():
         self.stopwatch=self.ffmpeg.stopwatch
         #: Last control state. End of file does not update this value.
         self.status="pause"
+
+    def _add_filter(self, kind: str, filter_graph, expected_type):
+        if not isinstance(filter_graph, expected_type):
+            raise TypeError(f"{kind.capitalize()} filter must be a {expected_type.__name__} instance.")
+        if not filter_graph.getFilter():
+            raise ValueError("Add at least one filter to the graph before registering it with Media.")
+        if self.ffmpeg.loader["thread"] is not None:
+            raise RuntimeError("Register media filters before the first call to play().")
+
+        processors = self.ffmpeg.loader[f"{kind}_processor"]
+        if any(getattr(processor, "__self__", None) is filter_graph
+               for processor in processors):
+            raise ValueError(f"This {kind} filter graph is already registered.")
+        # Keep graph filters in registration order and before the built-in
+        # frame-to-image / frame-to-array conversion processor.
+        processors.insert(max(0, len(processors) - 1), filter_graph.Process)
+        return filter_graph
+
+    def add_audio_filter(self, audio_filter: AudioFilter):
+        """Register an ``AudioFilter`` to run before audio array conversion.
+
+        Call this after configuring the graph and before ``play()``. The
+        graph is reset automatically when playback starts or seeks.
+        """
+        return self._add_filter("audio", audio_filter, AudioFilter)
+
+    def add_video_filter(self, video_filter: VideoFilter):
+        """Register a ``VideoFilter`` to run before video image conversion.
+
+        Call this after configuring the graph and before ``play()``. The
+        graph is reset automatically when playback starts or seeks.
+        """
+        return self._add_filter("video", video_filter, VideoFilter)
+
     def play(self, audioDevice:Optional[int]=None, videoFrame:Optional[Union[tk.Label, tk.Canvas]]=None, video:Optional[int]=None,
              audio:Optional[int]=None, frame_type:Literal["label", "canvas"]="label",
              audio_layout:Literal["mono", "stereo", "5.1", "7.1"]="stereo", *,

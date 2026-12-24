@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import av
 
+from media import Media
 from media._ffmpeg import AudioFilter, Stream, VideoFilter
 from media.audio import Audio
 
@@ -31,10 +32,10 @@ class FilterGraphTests(unittest.TestCase):
             "-c:a", "aac", "-ac", "2", str(cls.path),
         ], check=True, timeout=20)
 
-    def make_stream(self):
-        stream = Stream(str(self.path))
-        self.addCleanup(stream.close)
-        return stream
+    def make_media(self):
+        player = Media(str(self.path))
+        self.addCleanup(player.close)
+        return player
 
     def test_video_filters_are_chained_in_addition_order(self):
         with av.open(str(self.path)) as container:
@@ -65,12 +66,13 @@ class FilterGraphTests(unittest.TestCase):
         self.assertTrue(frames)
         self.assertEqual({frame.sample_rate for frame in frames}, {44100})
 
-    def test_stream_passes_filtered_audio_to_array_conversion_at_output_rate(self):
-        stream = self.make_stream()
-        graph = AudioFilter(stream=stream.streams.audio[0])
+    def test_media_add_audio_filter_runs_before_array_conversion(self):
+        player = self.make_media()
+        stream = player.ffmpeg
+        graph = AudioFilter(stream=player.ffmpegs.audio[0])
         graph.addFilter("volume", "0.5")
         graph.addFilter("aresample", "44100")
-        stream.loader["audio_processor"].insert(0, graph.Process)
+        player.add_audio_filter(graph)
 
         stream.load(audio=0, queue_min=1, queue_max=100)
 
@@ -109,11 +111,12 @@ class FilterGraphTests(unittest.TestCase):
         self.assertEqual(len(delayed), 6)
         self.assertEqual(graph.flush(), [])
 
-    def test_stream_runs_filter_before_conversion_and_resets_it_on_seek(self):
-        stream = self.make_stream()
-        graph = VideoFilter(stream=stream.streams.video[0])
+    def test_media_add_video_filter_runs_before_conversion_and_resets_on_seek(self):
+        player = self.make_media()
+        stream = player.ffmpeg
+        graph = VideoFilter(stream=player.ffmpegs.video[0])
         graph.addFilter("reverse")
-        stream.loader["video_processor"].insert(0, graph.Process)
+        player.add_video_filter(graph)
 
         stream.load(video=0, queue_min=6, queue_max=6)
         first_graph = graph.filter
@@ -131,7 +134,8 @@ class FilterGraphTests(unittest.TestCase):
         self.assertIsNone(stream._loader_error)
 
     def test_default_processors_still_convert_video_without_a_filter(self):
-        stream = self.make_stream()
+        player = self.make_media()
+        stream = player.ffmpeg
         stream.load(video=0, queue_min=6, queue_max=6)
 
         items = list(stream._videoQ.queue)

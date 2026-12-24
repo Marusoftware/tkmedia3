@@ -225,10 +225,11 @@ Seeking, stopping, and closing stop the decoder before clearing buffers.
 filters in the order they should run. The graph connects the source, each
 filter, and the matching buffer sink automatically.
 
-Create the filter wrappers and register their `Process` methods before
-calling `Media.play()`. `Media.ffmpeg` is the internal `Stream` instance.
-Its existing processor lists are used, so the filter runs before the normal
-audio-array or video-image conversion.
+Create and configure the filter wrappers, then register them with
+`Media.add_audio_filter()` or `Media.add_video_filter()` before calling
+`Media.play()`. Media places each graph before the normal audio-array or
+video-image conversion, so applications do not need to access the internal
+processor lists.
 
 ### Video example
 
@@ -243,7 +244,7 @@ video_filter.addFilter("scale", "1280:720")
 if "eq" in video_filter.availableFilters():
     video_filter.addFilter("eq", "brightness=0.05:contrast=1.1")
 
-player.ffmpeg.loader["video_processor"].insert(0, video_filter.Process)
+player.add_video_filter(video_filter)
 player.play(video=0, videoFrame=label)
 ```
 
@@ -261,14 +262,14 @@ audio_filter = AudioFilter(stream=player.ffmpegs.audio[0])
 audio_filter.addFilter("volume", "0.8")
 audio_filter.addFilter("aresample", "44100")
 
-player.ffmpeg.loader["audio_processor"].insert(0, audio_filter.Process)
+player.add_audio_filter(audio_filter)
 player.play(audio=0)
 ```
 
 `volume` adjusts the signal level. `aresample` changes the sample rate. The
 resulting sample rate is also used to open the audio output device.
 
-### Combining filters and processor lists
+### Combining audio and video filters
 
 Add multiple filters to one graph to build a sequential chain. Audio and
 video graphs are independent, and both can be registered for one player.
@@ -283,24 +284,21 @@ audio_filter = AudioFilter(stream=player.ffmpegs.audio[0])
 audio_filter.addFilter("volume", "0.8")
 audio_filter.addFilter("aresample", "44100")
 
-player.ffmpeg.loader["video_processor"].insert(0, video_filter.Process)
-player.ffmpeg.loader["audio_processor"].insert(0, audio_filter.Process)
+player.add_video_filter(video_filter)
+player.add_audio_filter(audio_filter)
 player.play(video=0, audio=0, videoFrame=label)
 ```
 
 The `eq` step in this combined example also requires that filter to be
-available in the installed FFmpeg build. The `video_processor` and
-`audio_processor` lists can contain other processors before or after the
-filter method. Keep the normal conversion processor in the list. The
-examples insert at position zero so `toImage` and `toSdArray` receive the
-filtered frames.
+available in the installed FFmpeg build. When multiple graphs of the same
+type are registered, they run in registration order.
 
-When no filter is registered, the default processor lists continue to
-convert decoded video to Pillow images and audio to NumPy arrays as before.
-The `Process` method returns a list-like batch of zero, one, or multiple
-frames. The Stream expands that batch before running later processors. A
-filter that buffers input can return an empty batch temporarily, so no
-invalid value is passed to the conversion processor.
+When no filter is registered, decoded video and audio continue to be
+converted to Pillow images and NumPy arrays as before. The `Process` method
+returns a list-like batch of zero, one, or multiple frames. Media expands
+that batch before passing frames to the normal output conversion. A filter
+that buffers input can return an empty batch temporarily, so no invalid
+value is passed to the conversion step.
 
 ### Filter API and lifecycle
 
@@ -311,10 +309,12 @@ parameters can instead be supplied with `width`, `height`, `format`, and
 
 | Method | Description |
 | --- | --- |
+| `Media.add_audio_filter(graph)` | Register an `AudioFilter` before playback. It runs before conversion to NumPy arrays. |
+| `Media.add_video_filter(graph)` | Register a `VideoFilter` before playback. It runs before conversion to Pillow images. |
 | `addFilter(name, args=None, **options)` | Append and connect one FFmpeg filter. Each call rebuilds and configures the sequential graph. |
-| `Process(frame)` | Push one frame and return all output currently available. Register this method in a processor list. |
-| `flush()` | Send EOF and return delayed output frames. Stream calls this automatically at natural EOF. |
-| `reset()` | Rebuild the graph and discard buffered frames. Stream does this after a seek and when stopping. |
+| `Process(frame)` | Push one frame and return all output currently available. Media calls this automatically for registered graphs. |
+| `flush()` | Send EOF and return delayed output frames. Media calls this automatically at natural EOF. |
+| `reset()` | Rebuild the graph and discard buffered frames. Media does this after a seek and when stopping. |
 | `getFilter()` | Return the configured PyAV filter contexts. `getFilter(name)` returns the first context matching its filter name or node name. |
 | `availableFilters()` | Return the set of filter names available in the active PyAV/FFmpeg build. |
 
@@ -331,12 +331,14 @@ that follow it. `stop()` and `close()` discard pending graph output. `seek()`
 stops the decoder, clears queued frames, and rebuilds the graphs so output
 from the previous position cannot appear after the seek.
 
-Build and register graphs before playback. Changing a graph after it has
-started processing raises `RuntimeError`. Stop playback before adding or
-changing filters. For advanced use, the PyAV graph and source are exposed as
-`filter` and `src`, and the configured sink is available as `sink`. Direct
-PyAV graph operations must follow PyAV's graph lifecycle and must not race
-with Stream processing.
+Build and register graphs before the first call to `Media.play()`; registering
+another graph after playback has started raises `RuntimeError`. A graph that
+is already registered can be reconfigured after stopping playback, because
+Media resets it when stopping. Changing a graph while it is actively
+processing raises `RuntimeError`. For advanced use, the PyAV graph and source
+are exposed as `filter` and `src`, and the configured sink is available as
+`sink`. Direct PyAV graph operations must follow PyAV's graph lifecycle and
+must not race with Media processing.
 
 ## Fit video to a widget
 
